@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Create a Linux desktop launcher and icon for an executable."""
+
+import argparse
+from contextlib import ExitStack
+import fcntl
+import hashlib
+from html import escape
+import os
+from pathlib import Path
+import re
+import shutil
+from tempfile import TemporaryDirectory
+
+
+def desktop_value(value, *, escape_spaces=True):
+    """Escape a string for the desktop entry's key/value layer."""
+    escaped = (value.replace("\\", "\\\\")
+               .replace("\n", "\\n")
+               .replace("\r", "\\r")
+               .replace("\t", "\\t"))
+    return escaped.replace(" ", "\\s") if escape_spaces else escaped
+
+
+def exec_argument(value):
+    """Quote one argument for the Exec command line."""
+    quoted = re.sub(r'(["`$\\])', r'\\\1', value)
+    return f'"{quoted.replace("%", "%%")}"'
+
+
+def exec_value(binary):
+    path = str(binary)
+    if "=" in path or "%" in path or not path.isascii():
+        # The executable token cannot contain '='; some launchers also look
+        # up that token before expanding '%%'. Use a fixed command and encode
+        # the filename as octal bytes so it stays ASCII and cannot become code.
+        encoded = "".join(f"\\{byte:03o}" for byte in os.fsencode(path))
+        # The trailing slash prevents command substitution stripping newlines.
+        script = f'path=$(printf \'{encoded}/\'); exec "${{path%/}}"'
+        command = f"/bin/sh -c {exec_argument(script)}"
+    else:
+        command = exec_argument(path)
+    # Keep the command's token separators as ordinary spaces for validators.
+    return desktop_value(command, escape_spaces=False)
+
+
+def default_icon(name):
+    words = re.findall(r"[^\W_]+", name)
+    initials = "".join(word[0] for word in words[:2]).upper()[:2] or "?"
+    colors = ("#315b91", "#65388d", "#17645c", "#91472d", "#8a365b")
+    color = colors[hashlib.sha256(name.encode()).digest()[0] % len(colors)]
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <rect x="4" y="4" width="120" height="120" rx="26" fill="{color}"/>
+  <text x="64" y="64" dy=".35em" text-anchor="middle" fill="white"
+        font-family="sans-serif" font-size="52" font-weight="bold">{escape(initials)}</text>
+</svg>
+"""
+
+
+def write_outputs(launcher, entry, icon, artwork, name, binary, force):
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    # Serialize updates to launchers in this directory without a lock file.
+    lock = os.open(launcher.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        stage_outputs(launcher, entry, icon, artwork, name, binary, force)
+    finally:
+        os.close(lock)
+
+
+def stage_outputs(launcher, entry, icon, artwork, name, binary, force):
+    for destination in (icon, launcher):
+        if destination.is_dir() or (not force and os.path.lexists(destination)):
+            raise FileExistsError(f"output already exists: {destination}")
+        if destination.exists() and destination.samefile(binary):
+            raise ValueError(f"output would overwrite the executable: {destination}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+
+    # Stage both files before publishing either, in their target directories
+    # so publishing does not depend on both directories being on one filesystem.
+    with ExitStack() as temporary_dirs:
+        icon_stage = Path(temporary_dirs.enter_context(TemporaryDirectory(dir=icon.parent))) / icon.name
+        entry_stage = Path(temporary_dirs.enter_context(TemporaryDirectory(dir=launcher.parent))) / launcher.name
+        if artwork is None:
+            icon_stage.write_text(default_icon(name), encoding="utf-8")
+        else:
+            shutil.copyfile(artwork, icon_stage)
+        entry_stage.write_text(entry, encoding="utf-8")
+
+        if force:
+            previous_icon = icon_stage.parent / "previous-icon"
+            if os.path.lexists(icon):
+                os.link(icon, previous_icon, follow_symlinks=False)
+            icon_stage.replace(icon)
+            try:
+                entry_stage.replace(launcher)
+            except OSError:
+                if os.path.lexists(previous_icon):
+                    previous_icon.replace(icon)
+                else:
+                    icon.unlink()
+                raise
+        else:
+            os.link(icon_stage, icon)
+            try:
+                os.link(entry_stage, launcher)
+            except OSError:
+                if icon.exists() and icon_stage.samefile(icon):
+                    icon.unlink()
+                raise
+
+
+def generate(args):
+    binary = args.binary.expanduser().absolute()
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError(f"not an executable file: {binary}")
+
+    filename = binary.name.encode("utf-8", errors="replace").decode("utf-8")
+    if filename.lower().endswith(".appimage"):
+        filename = filename[:-len(".appimage")]
+    name = args.name if args.name is not None else filename or "Application"
+    if not name.strip():
+        raise ValueError("the application name cannot be blank")
+    launcher_id = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    if not launcher_id:
+        launcher_id = "app-" + hashlib.sha256(name.encode()).hexdigest()[:12]
+    if len(launcher_id) > 120:
+        digest = hashlib.sha256(name.encode()).hexdigest()[:12]
+        launcher_id = launcher_id[:107] + "-" + digest
+
+    artwork = args.icon.expanduser() if args.icon else None
+    extension = ".svg" if artwork is None else artwork.suffix.lower()
+    if artwork is not None and (
+        extension not in {".svg", ".png", ".xpm"} or not artwork.is_file()
+    ):
+        raise ValueError("--icon must point to a PNG, SVG, or XPM file")
+
+    if args.install:
+        data_home = Path(os.environ.get("XDG_DATA_HOME", ""))
+        if not data_home.is_absolute():
+            data_home = Path.home() / ".local" / "share"
+        launcher_dir = data_home / "applications"
+        icon_dir = data_home / "icons" / "desktop-file-generator"
+    else:
+        launcher_dir = icon_dir = (args.output_dir or Path.cwd()).expanduser().absolute()
+
+    launcher = launcher_dir / f"{launcher_id}.desktop"
+    icon = icon_dir / f"{launcher_id}{extension}"
+    entry = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        f"Name={desktop_value(name)}\n"
+        f"Exec={exec_value(binary)}\n"
+        f"Icon={desktop_value(str(icon))}\n"
+        f"Terminal={str(args.terminal).lower()}\n"
+    )
+    write_outputs(launcher, entry, icon, artwork, name, binary, args.force)
+    return launcher, icon
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path, help="path to an executable or AppImage")
+    parser.add_argument("--name", help="display name (default: executable filename)")
+    parser.add_argument("--icon", type=Path, help="copy this PNG, SVG, or XPM icon")
+    parser.add_argument("--terminal", action="store_true", help="launch in a terminal")
+    parser.add_argument("--force", action="store_true", help="replace existing output files")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--output-dir", type=Path, help="write both files here (default: current directory)")
+    output.add_argument("--install", action="store_true", help="install in the current user's application menu")
+    args = parser.parse_args()
+
+    try:
+        launcher, icon = generate(args)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
+    print(launcher)
+    print(icon)
+
+
+if __name__ == "__main__":
+    main()
